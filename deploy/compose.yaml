@@ -3,6 +3,7 @@
 services:
   mosaic:
     image: ghcr.io/mayurjivani/mosaic:latest
+    pull_policy: always
     network_mode: host
     restart: unless-stopped
     user: "1000:1000"
