@@ -6,6 +6,8 @@ import WidgetBox from "./WidgetBox"
 import ObjectList from "./ObjectList"
 import StreamPreview from "./StreamPreview"
 import ChatPanel from "./ChatPanel"
+import CampaignDesk, { OnAirStrip, useCampaigns } from "./CampaignDesk"
+import { AnimatePresence } from "motion/react"
 import { useRoom } from "../lib/useSync"
 import { useUpload } from "../lib/useUpload"
 import { stripToRelayPath, getFileServerOrigin } from "../lib/mediaUrl"
@@ -445,6 +447,10 @@ export default function EditorBoard() {
   const [room] = useState(() => new URLSearchParams(window.location.search).get("room"))
   const [code] = useState(() => new URLSearchParams(window.location.search).get("code"))
   const [nickname] = useState(() => new URLSearchParams(window.location.search).get("nick") || "mod")
+  // The streamer's link carries owner=; the shared mod link never does.
+  const [owner] = useState(() => new URLSearchParams(window.location.search).get("owner"))
+  const camp = useCampaigns()
+  const [deskOpen, setDeskOpen] = useState(false)
 
   const [widgets, setWidgets] = useState([])
   const [assets, setAssets] = useState([])
@@ -469,7 +475,10 @@ export default function EditorBoard() {
     role: "editor",
     code,
     nickname,
+    owner,
+    onOther: camp.onMessage,
     onState: (s) => {
+      camp.onState(s)
       setCanvas({ w: s.canvasW, h: s.canvasH })
       setWidgets(s.widgets ?? [])
       setAssets(s.assets ?? [])
@@ -717,8 +726,8 @@ export default function EditorBoard() {
         onCreate={async (w, h, nick) => {
           const res = await fetch(`${getFileServerOrigin()}/room?canvasW=${w}&canvasH=${h}`, { method: "POST" })
           if (!res.ok) throw new Error("bad response")
-          const { roomId, token } = await res.json()
-          history.replaceState(null, "", `/?room=${roomId}&code=${token}&nick=${encodeURIComponent(nick)}`)
+          const { roomId, token, ownerKey } = await res.json()
+          history.replaceState(null, "", `/?room=${roomId}&code=${token}&owner=${ownerKey}&nick=${encodeURIComponent(nick)}`)
           window.location.reload()
         }}
       />
@@ -967,6 +976,11 @@ export default function EditorBoard() {
         onPlaySound={playSound}
         onDuplicate={duplicateWidget}
       />
+
+      <OnAirStrip camp={camp} send={sync.send} onOpen={() => setDeskOpen(true)} />
+      <AnimatePresence>
+        {deskOpen && <CampaignDesk camp={camp} send={sync.send} upload={upload} onClose={() => setDeskOpen(false)} />}
+      </AnimatePresence>
     </div>
   )
 }

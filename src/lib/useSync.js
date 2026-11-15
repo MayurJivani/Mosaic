@@ -37,12 +37,14 @@ export function useRoom({
   onAssetPut,
   onAssetDel,
   onStreamSet,
+  owner,
+  onOther,
 }) {
   const wsRef = useRef(null)
   const [connected, setConnected] = useState(false)
 
   const handlersRef = useRef({})
-  handlersRef.current = { onState, onWidgetPut, onWidgetDel, onWidgetReorder, onClearAll, onPlaySound, onChat, onAssetPut, onAssetDel, onStreamSet }
+  handlersRef.current = { onState, onWidgetPut, onWidgetDel, onWidgetReorder, onClearAll, onPlaySound, onChat, onAssetPut, onAssetDel, onStreamSet, onOther }
 
   const roleRef = useRef(role)
   const codeRef = useRef(code)
@@ -50,6 +52,8 @@ export function useRoom({
   roleRef.current = role
   codeRef.current = code
   nicknameRef.current = nickname
+  const ownerRef = useRef(owner)
+  ownerRef.current = owner
 
   useEffect(() => {
     if (!roomId) return
@@ -70,6 +74,7 @@ export function useRoom({
         const payload = { type: "join", roomId, role: roleRef.current }
         if (codeRef.current) payload.code = codeRef.current
         if (nicknameRef.current) payload.nickname = nicknameRef.current
+        if (ownerRef.current) payload.owner = ownerRef.current
         ws.send(JSON.stringify(payload))
         ping = setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "ping" }))
@@ -96,6 +101,7 @@ export function useRoom({
           case "asset-put":       h.onAssetPut?.(msg.asset); break
           case "asset-del":       h.onAssetDel?.(msg.id); break
           case "stream-set":      h.onStreamSet?.(msg.stream); break
+          default:                h.onOther?.(msg) // campaign-*, ad, product-lookup, error
         }
       }
 

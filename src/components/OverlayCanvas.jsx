@@ -2,6 +2,7 @@ import { useRef, useState, useEffect, useCallback } from "react"
 import { useRoom } from "../lib/useSync"
 import { resolvePlaybackUrl } from "../lib/mediaUrl"
 import { widgetStyle, isRenderedOnStream } from "../lib/widgetStyle"
+import AdPanel from "./AdPanel"
 
 /**
  * The OBS browser source. Transparent, read-only, renders whatever the mods
@@ -12,6 +13,7 @@ export default function OverlayCanvas() {
   const [room] = useState(() => new URLSearchParams(window.location.search).get("room"))
   const [widgets, setWidgets] = useState([])
   const [canvas, setCanvas] = useState({ w: 1920, h: 1080 })
+  const [ad, setAd] = useState(null)
 
   const audioRefs = useRef(new Map())
   const audioLocks = useRef([])
@@ -43,7 +45,9 @@ export default function OverlayCanvas() {
     onState: (s) => {
       setCanvas({ w: s.canvasW, h: s.canvasH })
       setWidgets(s.widgets ?? [])
+      setAd(s.ad ?? null)
     },
+    onOther: (m) => { if (m.type === "ad") setAd(m.ad ?? null) },
     onWidgetPut: (w) => setWidgets((p) => {
       const i = p.findIndex((x) => x.id === w.id)
       if (i < 0) return [...p, w]
@@ -149,6 +153,7 @@ export default function OverlayCanvas() {
           }
           return null
         })}
+        <AdPanel ad={ad} canvasW={canvas.w} canvasH={canvas.h} />
       </div>
     </div>
   )

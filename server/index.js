@@ -31,6 +31,7 @@ import { networkInterfaces } from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { WebSocketServer } from "ws"
+import * as campaign from "./campaign.js"
 
 // PORT is what every PaaS injects (Coolify included); MOSAIC_PORT stays as the
 // explicit override for running several rooms' relays side by side locally.
@@ -122,7 +123,8 @@ const SECURITY = {
     // from another; both are needed or the board and the overlay silently fall
     // back to system fonts — visible on stream, not just in the editor.
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-    `img-src 'self' data: blob: ${EMOTE_IMG_CDNS}`,
+    // Product campaigns may show pictures straight from Amazon's image CDN.
+    `img-src 'self' data: blob: ${EMOTE_IMG_CDNS} https://m.media-amazon.com`,
     "media-src 'self' data: blob:",
     `connect-src 'self' ws: wss: ${EMOTE_API_ORIGINS}`,
     "font-src 'self' data: https://fonts.gstatic.com",
@@ -294,6 +296,13 @@ function getRoom(id) {
       stream: { platform: null, channel: "" },
       canvasW: 1920,
       canvasH: 1080,
+      // The streamer's own secret: campaign editing needs it, the mod code does not.
+      ownerKey: null,
+      campaigns: new Map(),
+      playback: campaign.idle(),
+      modsControl: true,
+      adTimer: null,
+      lookups: 0,
     }
     rooms.set(id, r)
   }
@@ -465,10 +474,11 @@ const http = createServer((req, res) => {
     const token = randomBytes(6).toString("hex")
     const room = getRoom(roomId)
     room.token = token
+    room.ownerKey = randomBytes(12).toString("base64url")
     room.canvasW = clamp(Number(parsed.searchParams.get("canvasW") ?? 1920), 32, 8192) || 1920
     room.canvasH = clamp(Number(parsed.searchParams.get("canvasH") ?? 1080), 32, 8192) || 1080
     res.writeHead(200, { "Content-Type": "application/json" })
-    res.end(JSON.stringify({ roomId, token }))
+    res.end(JSON.stringify({ roomId, token, ownerKey: room.ownerKey }))
     console.log(`[http] created room ${roomId}`)
     return
   }
@@ -692,6 +702,34 @@ function handleUpload(req, res, parsed) {
   })
 }
 
+// ── Campaign playback (relay-authoritative) ───────────────────────────────────
+
+const activeCampaign = (room) => room.campaigns.get(room.playback.campaignId) ?? null
+
+/**
+ * Tell everyone where playback stands, then arm the one timer that moves it on.
+ * Editors get the full clock; overlays get only the slide they have to draw.
+ */
+function publishPlayback(room) {
+  const now = Date.now()
+  toEditors(room, { type: "campaign-playback", playback: room.playback, serverNow: now })
+  toOverlays(room, { type: "ad", ad: campaign.adView(room.playback, activeCampaign(room)) })
+  armSlideTimer(room, now)
+}
+
+function armSlideTimer(room, now) {
+  clearTimeout(room.adTimer)
+  room.adTimer = null
+  const pb = room.playback
+  if (pb.status !== "playing" || !pb.visible) return
+  room.adTimer = setTimeout(() => {
+    const next = campaign.tick(room.playback, activeCampaign(room), Date.now())
+    if (next === room.playback) return armSlideTimer(room, Date.now())
+    room.playback = next
+    publishPlayback(room)
+  }, campaign.remainingAt(pb, now) + 5)
+}
+
 // ── WebSocket ─────────────────────────────────────────────────────────────────
 
 const wss = new WebSocketServer({
@@ -707,8 +745,8 @@ wss.on("connection", (ws, req) => {
   ws.isAlive = true
   ws.on("pong", () => { ws.isAlive = true })
 
-  /** @type {{ roomId: string|null, editor: boolean, overlay: boolean, nickname: string }} */
-  const meta = { roomId: null, editor: false, overlay: false, nickname: "mod" }
+  /** @type {{ roomId: string|null, editor: boolean, owner: boolean, overlay: boolean, nickname: string }} */
+  const meta = { roomId: null, editor: false, owner: false, overlay: false, nickname: "mod" }
 
   ws.on("message", (raw) => {
     let msg
@@ -763,6 +801,7 @@ wss.on("connection", (ws, req) => {
           session.expiresAt = Date.now() + SESSION_TTL_MS
         }
         meta.editor = true
+        meta.owner = !!room.ownerKey && typeof msg.owner === "string" && safeEqual(msg.owner, room.ownerKey)
         meta.roomId = roomId
         room.editors.add(ws)
       } else {
@@ -784,8 +823,16 @@ wss.on("connection", (ws, req) => {
       if (meta.editor) {
         state.assets = [...room.assets.values()]
         state.stream = room.stream
+        state.playback = room.playback
+        state.serverNow = Date.now()
+        state.isOwner = meta.owner
+        state.modsControl = room.modsControl
+      } else {
+        state.ad = campaign.adView(room.playback, activeCampaign(room))
       }
       send(ws, state, false)
+      // One frame per campaign: a full library in the state frame could pass the payload cap and drop the whole join.
+      if (meta.editor) for (const c of room.campaigns.values()) send(ws, { type: "campaign-put", campaign: c }, false)
       console.log(`[ws] ${meta.editor ? "editor" : "overlay"} joined ${roomId}`)
       return
     }
@@ -881,6 +928,64 @@ wss.on("connection", (ws, req) => {
             ts: Date.now(),
           }
           toEditors(room, chatMsg)
+          break
+        }
+
+        // ── product campaigns: the streamer edits, permitted mods drive ──────
+        case "campaign-put": {
+          if (!meta.owner) { send(ws, { type: "error", message: "only the streamer can edit campaigns" }, false); break }
+          const c = campaign.sanitizeCampaign(msg.campaign)
+          if (!c) break
+          if (!room.campaigns.has(c.id) && room.campaigns.size >= campaign.MAX_CAMPAIGNS) {
+            send(ws, { type: "error", message: "campaign cap reached" }, false)
+            break
+          }
+          room.campaigns.set(c.id, c)
+          toEditors(room, { type: "campaign-put", campaign: c })
+          if (room.playback.campaignId === c.id) {
+            room.playback = campaign.reconcile(room.playback, c, Date.now())
+            publishPlayback(room)
+          }
+          break
+        }
+
+        case "campaign-del": {
+          if (!meta.owner) { send(ws, { type: "error", message: "only the streamer can edit campaigns" }, false); break }
+          const id = String(msg.id ?? "")
+          if (!room.campaigns.delete(id)) break
+          toEditors(room, { type: "campaign-del", id })
+          if (room.playback.campaignId === id) {
+            room.playback = campaign.idle(room.playback.seq + 1)
+            publishPlayback(room)
+          }
+          break
+        }
+
+        case "campaign-perm": {
+          if (!meta.owner) break
+          room.modsControl = !!msg.modsControl
+          toEditors(room, { type: "campaign-perm", modsControl: room.modsControl })
+          break
+        }
+
+        case "campaign-ctl": {
+          if (!meta.owner && !room.modsControl) { send(ws, { type: "error", message: "the streamer has locked campaign controls" }, false); break }
+          const target = msg.action === "start" ? room.campaigns.get(String(msg.campaignId ?? "")) : activeCampaign(room)
+          if (msg.action === "start" && !target) break
+          const out = campaign.control(room.playback, target, msg, Date.now())
+          if (out.error) { send(ws, { type: "campaign-ctl-refused", action: String(msg.action ?? ""), reason: out.error }, false); break }
+          room.playback = out.pb
+          publishPlayback(room)
+          break
+        }
+
+        case "product-lookup": {
+          if (!meta.owner) break
+          const reqId = String(msg.reqId ?? "").slice(0, 64)
+          if (room.lookups >= 3) { send(ws, { type: "product-lookup", reqId, ok: false, error: "busy, try again in a moment" }, false); break }
+          room.lookups++
+          campaign.lookupAmazon(msg.url).then((r) => send(ws, { type: "product-lookup", reqId, ...r }, false))
+            .finally(() => { room.lookups-- })
           break
         }
       }

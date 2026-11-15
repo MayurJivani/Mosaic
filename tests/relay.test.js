@@ -111,9 +111,9 @@ async function makeRoom(canvasW = 1920, canvasH = 1080) {
 
 // `wait` consumes the message it matches, so the join handshake has to be
 // handed back rather than swallowed — several tests assert on it.
-async function editorIn(roomId, token) {
+async function editorIn(roomId, token, owner) {
   const e = await client()
-  e.send({ type: "join", roomId, role: "editor", code: token })
+  e.send({ type: "join", roomId, role: "editor", code: token, owner })
   e.state = await e.wait("state")
   return e
 }
@@ -852,4 +852,165 @@ test("an oversized socket frame closes that socket, not the server", async () =>
   ws.on("error", () => {})
   await new Promise((r) => { ws.on("open", () => ws.send("x".repeat(2_000_000))); ws.on("close", r) })
   assert.equal((await fetch(`${HTTP}/net`)).ok, true)
+})
+
+// ── Product campaigns ────────────────────────────────────────────────────────
+
+const AFF = "https://www.amazon.in/dp/B0D9S87H53/ref=va_live_carousel?tag=onamztoasterr-21&pd_rd_i=B0D9S87H53"
+const deal = (over = {}) => ({
+  id: "c1", name: "Deal of the Day", defaultDuration: 3, loop: true,
+  products: ["a", "b", "c"].map((id) => ({ id, title: `Product ${id}`, salePrice: 999, originalPrice: 1999, affiliateUrl: AFF, features: ["Fast"] })),
+  ...over,
+})
+
+/** Streamer + one mod + OBS, all joined, with campaign c1 saved. */
+async function campaignRoom(campaign = deal()) {
+  const { roomId, token, ownerKey } = await makeRoom(1280, 720)
+  const owner = await editorIn(roomId, token, ownerKey)
+  const mod = await editorIn(roomId, token)
+  const obs = await overlayIn(roomId)
+  owner.send({ type: "campaign-put", campaign })
+  await mod.wait("campaign-put")
+  owner.clear(); mod.clear(); obs.clear()
+  return { roomId, token, ownerKey, owner, mod, obs }
+}
+
+test("room creation hands out an owner key, and only it can edit campaigns", async () => {
+  const { roomId, token, ownerKey } = await makeRoom()
+  assert.ok(ownerKey && ownerKey !== token)
+  const owner = await editorIn(roomId, token, ownerKey)
+  const mod = await editorIn(roomId, token)
+  const forger = await editorIn(roomId, token, "guess")
+  assert.equal(owner.state.isOwner, true)
+  assert.equal(mod.state.isOwner, false)
+  assert.equal(forger.state.isOwner, false)
+
+  mod.send({ type: "campaign-put", campaign: deal() })
+  assert.match((await mod.wait("error")).message, /streamer/)
+  await owner.none("campaign-put")
+
+  owner.send({ type: "campaign-put", campaign: deal() })
+  assert.equal((await mod.wait("campaign-put")).campaign.products.length, 3)
+})
+
+test("campaigns are never sent to the overlay, and the overlay cannot control them", async () => {
+  const { owner, obs, mod } = await campaignRoom()
+  owner.send({ type: "campaign-put", campaign: deal({ name: "Renamed" }) })
+  await mod.wait("campaign-put")
+  await obs.none("campaign-put")
+  obs.send({ type: "campaign-ctl", action: "start", campaignId: "c1" })
+  await obs.none("ad")
+  await mod.none("campaign-playback")
+})
+
+test("start reaches every board and the overlay; the overlay gets the slide but no links or queue", async () => {
+  const { mod, obs, owner } = await campaignRoom()
+  mod.send({ type: "campaign-ctl", action: "start", campaignId: "c1" })
+  const pb = (await owner.wait("campaign-playback")).playback
+  assert.equal(pb.status, "playing")
+  assert.equal(pb.productId, "a")
+  assert.equal(pb.count, 3)
+  const { ad } = await obs.wait("ad")
+  assert.equal(ad.product.title, "Product a")
+  assert.equal(ad.product.discountPercent, 50)
+  const wire = JSON.stringify(ad)
+  assert.ok(!wire.includes("amazon.in") && !wire.includes("Deal of the Day") && !wire.includes("Product b"))
+})
+
+test("the relay advances slides on its own clock", async () => {
+  const { mod, obs } = await campaignRoom()
+  mod.send({ type: "campaign-ctl", action: "start", campaignId: "c1" })
+  await obs.wait("ad")
+  const next = await obs.wait("ad", 4500)
+  assert.equal(next.ad.product.id, "b")
+})
+
+test("simultaneous NEXT from two mods moves one slide, not two", async () => {
+  const { roomId, token, mod, owner } = await campaignRoom()
+  const mod2 = await editorIn(roomId, token)
+  mod.send({ type: "campaign-ctl", action: "start", campaignId: "c1" })
+  const { seq } = (await mod2.wait("campaign-playback")).playback
+  mod.send({ type: "campaign-ctl", action: "next", seq })
+  mod2.send({ type: "campaign-ctl", action: "next", seq })
+  await sleep(200)
+  const last = owner.inbox.filter((m) => m.type === "campaign-playback").at(-1)
+  assert.equal(last.playback.productId, "b")
+})
+
+test("pause, hide and stop: hide keeps the position, stop clears the overlay", async () => {
+  const { mod, obs } = await campaignRoom()
+  mod.send({ type: "campaign-ctl", action: "start", campaignId: "c1", productId: "b" })
+  let pb = (await mod.wait("campaign-playback")).playback
+  mod.send({ type: "campaign-ctl", action: "pause" })
+  pb = (await mod.wait("campaign-playback")).playback
+  assert.equal(pb.status, "paused")
+  mod.send({ type: "campaign-ctl", action: "hide" })
+  pb = (await mod.wait("campaign-playback")).playback
+  assert.equal(pb.visible, false)
+  assert.equal(pb.productId, "b")
+  obs.clear()
+  mod.send({ type: "campaign-ctl", action: "stop" })
+  assert.equal((await obs.wait("ad")).ad, null)
+})
+
+test("an OBS refresh and a mod reconnect both land on the same slide", async () => {
+  const { roomId, token, mod, obs } = await campaignRoom()
+  mod.send({ type: "campaign-ctl", action: "start", campaignId: "c1", productId: "c" })
+  await obs.wait("ad")
+  obs.close(); mod.close()
+  const obs2 = await overlayIn(roomId)
+  assert.equal(obs2.state.ad.product.id, "c")
+  const mod2 = await editorIn(roomId, token)
+  assert.equal(mod2.state.playback.productId, "c")
+  assert.ok(mod2.state.serverNow)
+  assert.equal((await mod2.wait("campaign-put")).campaign.id, "c1", "campaigns come back after the state frame")
+})
+
+test("the streamer can lock mods out of playback", async () => {
+  const { owner, mod } = await campaignRoom()
+  owner.send({ type: "campaign-perm", modsControl: false })
+  assert.equal((await mod.wait("campaign-perm")).modsControl, false)
+  mod.send({ type: "campaign-ctl", action: "start", campaignId: "c1" })
+  assert.match((await mod.wait("error")).message, /locked/)
+  owner.clear()
+  mod.send({ type: "campaign-perm", modsControl: true })
+  await owner.none("campaign-perm")
+  owner.send({ type: "campaign-ctl", action: "start", campaignId: "c1" })
+  assert.equal((await mod.wait("campaign-playback")).playback.status, "playing")
+})
+
+test("hostile campaign data is sanitised before anyone sees it", async () => {
+  const { owner, mod } = await campaignRoom()
+  owner.send({ type: "campaign-put", campaign: deal({
+    name: "<img src=x onerror=alert(1)>".repeat(5),
+    products: [{ id: "x", title: "t", image: "https://evil.example/a.png", affiliateUrl: "javascript:alert(1)", salePrice: "lots" }],
+  }) })
+  const c = (await mod.wait("campaign-put")).campaign
+  assert.equal(c.name.length, 60)
+  assert.equal(c.products[0].image, "")
+  assert.equal(c.products[0].affiliateUrl, "")
+  assert.equal(c.products[0].salePrice, null)
+})
+
+test("editing or deleting the live campaign updates the overlay; ads leave widgets alone", async () => {
+  const { owner, obs } = await campaignRoom()
+  owner.send({ type: "widget-put", widget: text("w1") })
+  owner.send({ type: "campaign-ctl", action: "start", campaignId: "c1" })
+  await obs.wait("widget-put")
+  await obs.wait("ad")
+  owner.send({ type: "campaign-put", campaign: deal({ products: deal().products.map((p) => ({ ...p, title: `${p.title}!` })) }) })
+  assert.equal((await obs.wait("ad")).ad.product.title, "Product a!")
+  owner.send({ type: "campaign-del", id: "c1" })
+  assert.equal((await obs.wait("ad")).ad, null)
+  await obs.none("widget-del")
+})
+
+test("product lookup is streamer-only and refuses non-Amazon links without fetching", async () => {
+  const { owner, mod } = await campaignRoom()
+  mod.send({ type: "product-lookup", reqId: "r1", url: AFF })
+  await mod.none("product-lookup")
+  owner.send({ type: "product-lookup", reqId: "r2", url: "https://evil.example/dp/B0D9S87H53" })
+  const r = await owner.wait("product-lookup")
+  assert.equal(r.reqId, "r2")
+  assert.equal(r.ok, false)
 })
